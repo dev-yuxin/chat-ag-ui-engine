@@ -173,7 +173,11 @@ export type DocumentInputContent = {
     type: "url"
     value: string
   }
-  metadata?: Record<string, any>
+  metadata?: {
+    mimeType?: string
+    filename?: string
+    size?: number
+  }
 }
 
 export type AssistantMessage = {
