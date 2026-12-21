@@ -177,6 +177,7 @@ export type DocumentInputContent = {
     mimeType?: string
     filename?: string
     size?: number
+    [key: string]: any
   }
 }
 
