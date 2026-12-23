@@ -3,6 +3,7 @@ import { EventType } from './types.js'
 import type {
   AGUIEvent,
   AGUIMessage,
+  AssistantMessage,
   ChatState,
   CustomEvent,
   ToolCall,
@@ -15,18 +16,14 @@ import type {
 export type CustomEventHandler = (event: CustomEvent, state: ChatState) => void
 
 /**
- * 创建一次 run 的 reducer（AGUIEvent => AGUIMessage），规则见 reducer.md。
+ * 创建一次 run 的 reducer（AGUIEvent => AGUIMessage）。
  * 所有不符合预期的情形直接抛异常，由 ChatEngine 的 onerror 置为 error 态并终止连接。
- * 每次 send() 创建新实例，run 级上下文（started/finished/toolCall 缓存）随之重置。
+ * 每次 send() 创建新实例，run 级上下文（started/finished/runId）随之重置。
  */
 export function createReducer(state: ChatState, onCustomEvent?: CustomEventHandler) {
   let started = false
   let finished = false
-  /** toolCallId => 缓存的 ToolCall；End 后保留条目，供 Result 校验 id 并取 toolCallName */
-  const toolCalls = new Map<
-    string,
-    { toolCall: ToolCall; parentMessageId: string; ended: boolean }
-  >()
+  let runId = ''
 
   const pushMessage = (msg: AGUIMessage) => {
     state.messages.push(msg)
@@ -42,11 +39,23 @@ export function createReducer(state: ChatState, onCustomEvent?: CustomEventHandl
     }
   }
 
+  /** 按 id 在全历史 AssistantMessage 上查找已挂载的 ToolCall（Tool 事件全部经此查找，天然跨轮次） */
+  const findToolCall = (toolCallId: string): ToolCall | undefined => {
+    for (const m of state.messages) {
+      if (m.role !== 'assistant') continue
+      const tc = m.toolCalls?.find((t) => t.id === toolCallId)
+      if (tc) return tc
+    }
+    return undefined
+  }
+
   const reduce = (event: AGUIEvent): void => {
     if (event.type === EventType.RUN_STARTED) {
       if (started) throw new Error('重复的 RUN_STARTED')
       if (!event.threadId) throw new Error('RUN_STARTED 缺少 threadId')
+      if (!event.runId) throw new Error('RUN_STARTED 缺少 runId')
       state.threadId = event.threadId
+      runId = event.runId
       started = true
       return
     }
@@ -58,12 +67,15 @@ export function createReducer(state: ChatState, onCustomEvent?: CustomEventHandl
         if (event.threadId !== state.threadId) {
           throw new Error(`RUN_FINISHED threadId 不一致: ${event.threadId}`)
         }
+        if (event.runId !== runId) {
+          throw new Error(`RUN_FINISHED runId 不一致: ${event.runId}`)
+        }
         finished = true
         return
       }
 
       case EventType.RUN_ERROR:
-        throw new Error(event.message)
+        throw new Error(event.message ?? '')
 
       case EventType.TEXT_MESSAGE_START: {
         requireNewMessageId(event.messageId)
@@ -96,72 +108,72 @@ export function createReducer(state: ChatState, onCustomEvent?: CustomEventHandl
 
       case EventType.TOOL_CALL_START: {
         if (!event.toolCallId) throw new Error('TOOL_CALL_START 缺少 toolCallId')
-        if (toolCalls.has(event.toolCallId)) {
+        if (findToolCall(event.toolCallId)) {
           throw new Error(`toolCallId 重复: ${event.toolCallId}`)
         }
         if (!event.toolCallName) throw new Error('TOOL_CALL_START 缺少 toolCallName')
         if (!event.parentMessageId) throw new Error('TOOL_CALL_START 缺少 parentMessageId')
-        const parent = state.messages.find((m) => m.id === event.parentMessageId)
-        if (!parent) {
+        const existing = state.messages.find((m) => m.id === event.parentMessageId)
+        let parent: AssistantMessage
+        if (!existing) {
           // parentMessageId 是新值：创建一条新的 AssistantMessage
-          pushMessage({
+          parent = {
             id: event.parentMessageId,
             role: 'assistant',
             timestamp: event.timestamp,
             content: '',
-          })
-        } else if (parent.role !== 'assistant') {
+          }
+          pushMessage(parent)
+        } else if (existing.role !== 'assistant') {
           throw new Error(`parentMessageId 不是 AssistantMessage: ${event.parentMessageId}`)
+        } else {
+          parent = existing
         }
-        // 先放缓存，End 时才挂到 AssistantMessage 上
-        toolCalls.set(event.toolCallId, {
-          toolCall: {
-            id: event.toolCallId,
-            type: 'function',
-            function: { name: event.toolCallName, arguments: '' },
-          },
-          parentMessageId: event.parentMessageId,
-          ended: false,
+        // START 即挂载（streaming=true），后续 ARGS/END/RESULT 全部查 state，天然跨轮次
+        if (!parent.toolCalls) parent.toolCalls = []
+        parent.toolCalls.push({
+          id: event.toolCallId,
+          type: 'function',
+          streaming: true,
+          function: { name: event.toolCallName, arguments: '' },
         })
         return
       }
 
       case EventType.TOOL_CALL_ARGS: {
-        const entry = toolCalls.get(event.toolCallId)
-        if (!entry || entry.ended) {
+        const tc = findToolCall(event.toolCallId)
+        if (!tc || !tc.streaming) {
           throw new Error(`TOOL_CALL_ARGS ToolCall 不存在或已结束: ${event.toolCallId}`)
         }
         if (typeof event.delta !== 'string') throw new Error('TOOL_CALL_ARGS delta 缺失')
-        entry.toolCall.function.arguments += event.delta
+        tc.function.arguments += event.delta
         return
       }
 
       case EventType.TOOL_CALL_END: {
-        const entry = toolCalls.get(event.toolCallId)
-        if (!entry || entry.ended) {
-          throw new Error(`TOOL_CALL_END 找不到缓存 ToolCall: ${event.toolCallId}`)
+        const tc = findToolCall(event.toolCallId)
+        if (!tc || !tc.streaming) {
+          throw new Error(`TOOL_CALL_END ToolCall 不存在或已结束: ${event.toolCallId}`)
         }
-        const parent = state.messages.find((m) => m.id === entry.parentMessageId)
-        if (!parent || parent.role !== 'assistant') {
-          throw new Error(`TOOL_CALL_END 找不到 AssistantMessage: ${entry.parentMessageId}`)
-        }
-        if (!parent.toolCalls) parent.toolCalls = []
-        parent.toolCalls.push(entry.toolCall)
-        entry.ended = true
+        tc.streaming = false
         return
       }
 
       case EventType.TOOL_CALL_RESULT: {
         requireNewMessageId(event.messageId)
-        const entry = toolCalls.get(event.toolCallId)
-        if (!entry) throw new Error(`TOOL_CALL_RESULT 未知 toolCallId: ${event.toolCallId}`)
+        const tc = findToolCall(event.toolCallId)
+        if (!tc) throw new Error(`TOOL_CALL_RESULT 未知 toolCallId: ${event.toolCallId}`)
+        if (tc.streaming) throw new Error(`TOOL_CALL_RESULT ToolCall 未结束: ${event.toolCallId}`)
+        if (state.messages.some((m) => m.role === 'tool' && m.toolCallId === event.toolCallId)) {
+          throw new Error(`TOOL_CALL_RESULT 重复: ${event.toolCallId}`)
+        }
         pushMessage({
           id: event.messageId,
           role: 'tool',
           timestamp: event.timestamp,
           content: event.content,
           toolCallId: event.toolCallId,
-          toolCallName: entry.toolCall.function.name,
+          toolCallName: tc.function.name,
         })
         return
       }
@@ -189,8 +201,8 @@ export function createReducer(state: ChatState, onCustomEvent?: CustomEventHandl
         }
         if (!Array.isArray(event.patch)) throw new Error('ACTIVITY_DELTA patch 必须是数组')
         // validateOperation=true：非法 op 抛 JsonPatchError；mutateDocument=false：克隆后应用，
-        // 根路径 replace 也能正确拿到新文档
-        msg.content = applyPatch(msg.content, event.patch, true, false).newDocument
+        // 根路径 replace 也能正确拿到新文档；banPrototypeModifications=true：禁止原型污染
+        msg.content = applyPatch(msg.content, event.patch, true, false, true).newDocument
         return
       }
 

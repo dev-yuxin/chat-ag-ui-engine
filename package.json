@@ -1,6 +1,6 @@
 {
   "name": "chat-ag-ui-engine",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "description": "精简版 ag-ui 协议 sdk，可集成进 Vue / React 等前端框架",
   "type": "module",
   "main": "./dist/index.js",

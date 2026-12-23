@@ -5,7 +5,6 @@ import type { CustomEventHandler } from './reducer.js'
 import type {
   AGUIEvent,
   AGUIMessage,
-  AssistantMessage,
   ChatState,
   ChatStatus,
   UserMessage,
@@ -93,14 +92,13 @@ export class ChatEngine {
     this.notify()
   }
 
-  /** 修改指定 assistant 消息上某个工具调用的入参（典型用于 Human-in-the-loop 表单提交） */
+  /** 修改指定 assistant 消息上某个工具调用的入参（典型用于 Human-in-the-loop 表单提交）；
+   * 仅限已结束（streaming 非 true）的工具，流式中的静默跳过 */
   setArguments(messageId: string, toolCallId: string, argumentsJsonStr: string) {
-    const msg = this.state.messages.find((m) => m.id === messageId) as
-      | AssistantMessage
-      | undefined
-    if (!msg) return
+    const msg = this.state.messages.find((m) => m.id === messageId)
+    if (!msg || msg.role !== 'assistant') return
     const tc = msg.toolCalls?.find((t) => t.id === toolCallId)
-    if (!tc) return
+    if (!tc || tc.streaming) return
     tc.function.arguments = argumentsJsonStr
     this.notify()
   }
@@ -180,6 +178,8 @@ export class ChatEngine {
         throw error
       },
       onclose: () => {
+        // abort 竞态守卫：库在"关流→onclose"之间不检查 abort，stop()/reset() 后的尾部 onclose 丢弃
+        if (controller.signal.aborted) return
         // 必须以 RunFinish/RunError 结束；未收到就断流属于协议违规
         if (!reducer.finished) {
           throw new Error('SSE 连接在 RUN_FINISHED 之前关闭')

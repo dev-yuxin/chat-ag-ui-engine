@@ -64,7 +64,6 @@ export type TextMessageEndEvent = {
   [key: string]: any
 }
 
-// ToolCallStartEvent, ToolCallArgsEvent, ToolCallEndEvent 通过 parentMessageId 挂载到 AssistantMessage 上
 export type ToolCallStartEvent = {
   type: EventType.TOOL_CALL_START
   timestamp: number
@@ -197,6 +196,7 @@ export type ToolCall = {
     name: string
     arguments: string
   }
+  streaming?: boolean // true: 入参流式中；缺省/false: 已结束
 }
 
 export type ToolMessage = {
